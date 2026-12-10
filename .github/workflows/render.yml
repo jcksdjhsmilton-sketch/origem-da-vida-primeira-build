@@ -1,0 +1,214 @@
+name: Render máximo — origem da vida
+
+on:
+  workflow_dispatch:
+    inputs:
+      transcribe_audio:
+        description: "Alinhar a narração ao roteiro com Whisper (mais preciso; demora alguns minutos)"
+        required: true
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: render-maximo-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Preparar áudio, sincronização e teste Blender
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    outputs:
+      matrix: ${{ steps.prep.outputs.matrix }}
+    steps:
+      - name: Baixar projeto
+        uses: actions/checkout@v4
+
+      - name: Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: pipeline/requirements.txt
+
+      - name: Dependências do sistema
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y ffmpeg libxi6 libxxf86vm1 libxfixes3 libxrender1 libgl1 libxkbcommon0 libsm6 libx11-6 libxext6 libgomp1 xz-utils fonts-dejavu-core
+
+      - name: Cache do Blender 4.5.3
+        id: blender-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/blender
+          key: blender-4.5.3-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Instalar Blender 4.5.3
+        if: steps.blender-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$RUNNER_TEMP/blender"
+          wget -q --tries=5 -O "$RUNNER_TEMP/blender.tar.xz" https://download.blender.org/release/Blender4.5/blender-4.5.3-linux-x64.tar.xz
+          tar -xf "$RUNNER_TEMP/blender.tar.xz" -C "$RUNNER_TEMP/blender" --strip-components=1
+          rm -f "$RUNNER_TEMP/blender.tar.xz"
+
+      - name: Configurar Blender e fontes
+        run: |
+          echo "BLENDER_BIN=$RUNNER_TEMP/blender/blender" >> "$GITHUB_ENV"
+          "$RUNNER_TEMP/blender/blender" --version | head -n 2
+          mkdir -p pipeline/fonts
+          curl -fsSL https://raw.githubusercontent.com/google/fonts/main/ofl/rajdhani/Rajdhani-Bold.ttf -o pipeline/fonts/Rajdhani-Bold.ttf
+          curl -fsSL https://raw.githubusercontent.com/google/fonts/main/ofl/rajdhani/Rajdhani-Medium.ttf -o pipeline/fonts/Rajdhani-Medium.ttf
+          curl -fsSL https://raw.githubusercontent.com/google/fonts/main/ofl/pressstart2p/PressStart2P-Regular.ttf -o pipeline/fonts/PressStart2P-Regular.ttf
+
+      - name: Dependências Python
+        run: python -m pip install -r pipeline/requirements.txt
+
+      - name: Validar sintaxe do pipeline
+        run: python -m compileall -q pipeline
+
+      - name: Testar matriz de frames e preset máximo
+        run: python -m unittest discover -s pipeline -p 'test_*.py' -v
+
+      - name: Preparar matriz em qualidade máxima
+        id: prep
+        run: |
+          if [[ "${{ inputs.transcribe_audio }}" == "true" ]]; then
+            python pipeline/prepare.py
+          else
+            python pipeline/prepare.py --no-whisper
+          fi
+
+      - name: Smoke test CPU + OpenImageDenoise em 1080x1920/48 samples
+        run: python pipeline/smoke_render.py
+
+      - name: Enviar entrada para os jobs de render
+        uses: actions/upload-artifact@v4
+        with:
+          name: render-inputs
+          path: |
+            work/*.json
+            work/narracao.wav
+            pipeline/fonts/*.ttf
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  render:
+    name: Bloco ${{ matrix.chunk.name }}
+    needs: prepare
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        chunk: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    steps:
+      - name: Baixar projeto
+        uses: actions/checkout@v4
+
+      - name: Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Dependências do Blender e FFmpeg
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y libxi6 libxxf86vm1 libxfixes3 libxrender1 libgl1 libxkbcommon0 libsm6 libx11-6 libxext6 libgomp1 xz-utils fonts-dejavu-core ffmpeg
+
+      - name: Restaurar Blender 4.5.3
+        id: blender-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/blender
+          key: blender-4.5.3-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Instalar Blender se não houver cache
+        if: steps.blender-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$RUNNER_TEMP/blender"
+          wget -q --tries=5 -O "$RUNNER_TEMP/blender.tar.xz" https://download.blender.org/release/Blender4.5/blender-4.5.3-linux-x64.tar.xz
+          tar -xf "$RUNNER_TEMP/blender.tar.xz" -C "$RUNNER_TEMP/blender" --strip-components=1
+          rm -f "$RUNNER_TEMP/blender.tar.xz"
+
+      - name: Configurar executável Blender
+        run: echo "BLENDER_BIN=$RUNNER_TEMP/blender/blender" >> "$GITHUB_ENV"
+
+      - name: Baixar áudio, timeline e fontes preparados
+        uses: actions/download-artifact@v4
+        with:
+          name: render-inputs
+          path: .
+
+      - name: Instalar Pillow
+        run: python -m pip install "Pillow>=10,<13"
+
+      - name: Render CPU de 30 frames + HUD (1080x1920, 48 samples)
+        run: python pipeline/render_chunk.py --chunk "${{ matrix.chunk.name }}"
+
+      - name: Guardar segmento renderizado
+        uses: actions/upload-artifact@v4
+        with:
+          name: seg-${{ matrix.chunk.name }}
+          path: out/${{ matrix.chunk.name }}.mp4
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  finalize:
+    name: Montar vídeo e publicar
+    needs: render
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Baixar projeto
+        uses: actions/checkout@v4
+
+      - name: Instalar FFmpeg
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y ffmpeg
+
+      - name: Baixar áudio e manifest
+        uses: actions/download-artifact@v4
+        with:
+          name: render-inputs
+          path: .
+
+      - name: Baixar todos os segmentos
+        uses: actions/download-artifact@v4
+        with:
+          pattern: seg-*
+          merge-multiple: true
+          path: segments
+
+      - name: Concatenar, adicionar narração e validar MP4
+        run: python pipeline/finalize.py
+
+      - name: Guardar vídeo final para download
+        uses: actions/upload-artifact@v4
+        with:
+          name: video-final-1080x1920
+          path: como_era_antes_da_primeira_build.mp4
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+      - name: Publicar vídeo na Release pública
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_NUMBER: ${{ github.run_number }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          TAG="video-${RUN_NUMBER}-${RUN_ATTEMPT}"
+          gh release create "$TAG" como_era_antes_da_primeira_build.mp4 \
+            --title "Como era antes da primeira Build — render máximo ${RUN_NUMBER}" \
+            --notes "Render automático em 1080×1920, 25 fps e 48 samples. Blender CPU + OpenImageDenoise." \
+            --latest
