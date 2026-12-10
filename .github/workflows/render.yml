@@ -54,14 +54,10 @@ jobs:
           tar -xf "$RUNNER_TEMP/blender.tar.xz" -C "$RUNNER_TEMP/blender" --strip-components=1
           rm -f "$RUNNER_TEMP/blender.tar.xz"
 
-      - name: Configurar Blender e fontes
+      - name: Configurar Blender
         run: |
           echo "BLENDER_BIN=$RUNNER_TEMP/blender/blender" >> "$GITHUB_ENV"
           "$RUNNER_TEMP/blender/blender" --version | head -n 2
-          mkdir -p pipeline/fonts
-          curl -fsSL https://raw.githubusercontent.com/google/fonts/main/ofl/rajdhani/Rajdhani-Bold.ttf -o pipeline/fonts/Rajdhani-Bold.ttf
-          curl -fsSL https://raw.githubusercontent.com/google/fonts/main/ofl/rajdhani/Rajdhani-Medium.ttf -o pipeline/fonts/Rajdhani-Medium.ttf
-          curl -fsSL https://raw.githubusercontent.com/google/fonts/main/ofl/pressstart2p/PressStart2P-Regular.ttf -o pipeline/fonts/PressStart2P-Regular.ttf
 
       - name: Dependências Python
         run: python -m pip install -r pipeline/requirements.txt
@@ -91,7 +87,6 @@ jobs:
           path: |
             work/*.json
             work/narracao.wav
-            pipeline/fonts/*.ttf
           if-no-files-found: error
           retention-days: 1
           compression-level: 0
